@@ -28,3 +28,12 @@ python3 search_books.py <md5> --seed /path/to/your/book.epub
 * `duckdb` (for `zlib3.py build`)
 * `orjson` (recommended for faster `aa_files.db` shard import)
 * `aria2c` (for BitTorrent database downloads)
+
+
+
+
+## AI disclosure
+
+Anna's archive is currently kinda dead, so ......
+
+Yeah, ok it's pretty much 99% vibecoded
