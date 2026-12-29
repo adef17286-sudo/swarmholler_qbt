@@ -85,7 +85,7 @@ def _size_str(path: Path) -> str:
 
 def show_status() -> None:
     print("Installed databases in", ROOT)
-    for name in ("aa_files.db", "books_torrents.db", "zlib3.db", "zlib3_files.db", "libgen.db"):
+    for name in ("aa_files.db", "zlib3.db", "zlib3_files.db", "libgen.db"):
         print(f"  {name:20s} {_size_str(ROOT / name)}")
     print(f"\nMetadata torrent:     {_size_str(AA_INDEX / AA_META_NAME)}")
     print(f"torrents.json:        {_size_str(AA_INDEX / 'torrents.json')}")

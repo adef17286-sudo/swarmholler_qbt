@@ -47,7 +47,6 @@ from time import monotonic
 from typing import Callable
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_DB = ROOT / "books_torrents.db"
 AA_FILES_DB = ROOT / "aa_files.db"
 ZLIB3_DB = ROOT / "zlib3.db"
 ZLIB3_FILES_DB = ROOT / "zlib3_files.db"
@@ -156,21 +155,6 @@ ARCHIVE_EXTS = {
 }
 ARCHIVE_WARNING = "⚠ WARNING:\nTHIS FILE IS BURIED INSIDE AN ARCHIVE"
 
-BASE_SELECT = """
-    SELECT
-        b.title,
-        b.author,
-        b.year,
-        b.lang,
-        b.format,
-        b.md5,
-        b.zlibrary_id AS torrent_location,
-        t.name AS torrent_name,
-        t.btih,
-        t.magnet
-"""
-
-
 # ---------- Database search ----------
 
 
@@ -190,7 +174,7 @@ def _fts_expr(text: str, mode: str, field: str | None = None) -> str:
     """Build a safe FTS5 MATCH expression for the requested looseness mode.
 
     - 'exact': exact whole words (AND, no prefix wildcard); filtered by substring
-               in _run_fts_query so it works with detail=column FTS5 tables.
+               in the SQL query so it works with detail=column FTS5 tables.
     - 'and':   all tokens must match; tokens >= 2 chars use prefix wildcard (*)
     - 'or':    any token >= 2 chars may match (BM25 ranks best matches first)
     """
@@ -245,7 +229,6 @@ def is_archive(row: dict, matched_name: str | None = None) -> bool:
 
 def search_md5(
     md5: str,
-    db_path: Path = DEFAULT_DB,
     limit: int = 20,
 ) -> list[dict]:
     match = MD5_RE.fullmatch(md5.strip())
@@ -279,22 +262,6 @@ def search_md5(
             d = dict(r)
             d["source"] = "aa_files"
             results.append(d)
-    if db_path.is_file():
-        with contextlib.closing(_connect(db_path)) as conn:
-            rows = conn.execute(
-                BASE_SELECT
-                + """
-                FROM books b
-                JOIN torrents t ON t.id = b.torrent_id
-                WHERE b.md5 = ?
-                LIMIT ?
-                """,
-                (digest, limit),
-            ).fetchall()
-        for r in rows:
-            d = dict(r)
-            d["source"] = "books_torrents"
-            results.append(d)
     if ZLIB3_DB.is_file():
         import zlib3
 
@@ -306,46 +273,10 @@ def search_md5(
     return _dedupe(results, limit)
 
 
-def _run_fts_query(
-    conn: sqlite3.Connection,
-    expr: str,
-    fmt: str | None,
-    lang: str | None,
-    limit: int,
-    exact_phrase: str | None = None,
-) -> list[dict]:
-    extra_sql, extra_params = _extra_filters(fmt, lang)
-    if exact_phrase:
-        extra_sql += " AND (lower(b.title) LIKE ? OR lower(b.author) LIKE ?)"
-        pat = "%" + exact_phrase.lower() + "%"
-        extra_params.extend([pat, pat])
-    pool = max(limit * 20, 400)
-    rows = conn.execute(
-        BASE_SELECT
-        + f"""
-        FROM (
-            SELECT rowid, bm25(books_fts, 2.0, 1.0) AS score
-            FROM books_fts
-            WHERE books_fts MATCH ?
-            ORDER BY score
-            LIMIT ?
-        ) hits
-        JOIN books b ON b.id = hits.rowid
-        JOIN torrents t ON t.id = b.torrent_id
-        WHERE 1=1 {extra_sql}
-        ORDER BY hits.score
-        LIMIT ?
-        """,
-        [expr, pool, *extra_params, limit],
-    ).fetchall()
-    return [dict(r) for r in rows]
-
-
 def search_name(
     query: str = "",
     author: str = "",
     *,
-    db_path: Path = DEFAULT_DB,
     mode: str = "auto",
     fmt: str | None = None,
     lang: str | None = None,
@@ -364,49 +295,6 @@ def search_name(
 
     hits: list[dict] = []
     mode_used = mode if mode in ("exact", "and", "or") else "and"
-    if db_path.is_file():
-        with contextlib.closing(_connect(db_path)) as conn:
-            if not _has_fts(conn):
-                raise RuntimeError(
-                    f"books_fts index is missing in {db_path.name}; rebuild it first."
-                )
-
-            def build(m: str) -> str:
-                parts = []
-                if query.strip():
-                    p = _fts_expr(query, m, field="title" if author.strip() else None)
-                    if p:
-                        parts.append(p)
-                if author.strip():
-                    p = _fts_expr(author, m, field="author")
-                    if p:
-                        parts.append(p)
-                return " AND ".join(parts)
-
-            if mode in ("exact", "and", "or"):
-                expr = build(mode)
-                if not expr:
-                    return [], "empty"
-                phrase = query.strip() if (mode == "exact" and query.strip()) else None
-                hits = _run_fts_query(conn, expr, fmt, lang, limit, exact_phrase=phrase)
-                for h in hits:
-                    h["source"] = "books_torrents"
-                mode_used = mode
-            else:
-                expr_and = build("and")
-                hits = _run_fts_query(conn, expr_and, fmt, lang, limit) if expr_and else []
-                mode_used = "and"
-                for h in hits:
-                    h["source"] = "books_torrents"
-                if not hits:
-                    all_toks = _tokens(query) + _tokens(author)
-                    if len(all_toks) >= 2:
-                        expr_or = build("or")
-                        if expr_or:
-                            hits = _run_fts_query(conn, expr_or, fmt, lang, limit)
-                            for h in hits:
-                                h["source"] = "books_torrents"
-                            mode_used = "or (fallback)"
 
     # Also query zlib3.db and libgen.db when installed.
     def _matches_filters(r: dict) -> bool:
@@ -420,14 +308,31 @@ def search_name(
         try:
             with contextlib.closing(_connect(AA_FILES_DB)) as aconn:
                 if _has_fts(aconn):
-                    expr = _fts_expr(query, "and", "title" if author.strip() else None) if query.strip() else ""
-                    if author.strip():
-                        aexpr = _fts_expr(author, "and", "author")
-                        expr = f"{expr} AND {aexpr}" if expr else aexpr
-                    if expr:
+                    def build_expr(search_mode: str) -> str:
+                        expr = (
+                            _fts_expr(
+                                query,
+                                search_mode,
+                                "title" if author.strip() else None,
+                            )
+                            if query.strip()
+                            else ""
+                        )
+                        if author.strip():
+                            aexpr = _fts_expr(author, search_mode, "author")
+                            expr = f"{expr} AND {aexpr}" if expr else aexpr
+                        return expr
+
+                    def run_aa_query(
+                        expr: str, exact_phrase: str | None = None
+                    ) -> list[sqlite3.Row]:
                         extra_sql, extra_params = _extra_filters(fmt, lang)
+                        if exact_phrase:
+                            extra_sql += " AND (lower(b.title) LIKE ? OR lower(b.author) LIKE ?)"
+                            phrase = "%" + exact_phrase.lower() + "%"
+                            extra_params.extend([phrase, phrase])
                         pool = max(limit * 20, 400)
-                        arows = aconn.execute(
+                        return aconn.execute(
                             f"""
                             SELECT
                                 lower(hex(b.md5)) AS md5,
@@ -455,6 +360,22 @@ def search_name(
                             """,
                             [expr, pool, *extra_params, limit],
                         ).fetchall()
+
+                    search_mode = mode if mode in ("exact", "and", "or") else "and"
+                    expr = build_expr(search_mode)
+                    if expr:
+                        phrase = query.strip() if search_mode == "exact" else None
+                        arows = run_aa_query(expr, phrase)
+                        if (
+                            not arows
+                            and mode == "auto"
+                            and len(_tokens(query) + _tokens(author)) >= 2
+                        ):
+                            or_expr = build_expr("or")
+                            if or_expr:
+                                arows = run_aa_query(or_expr)
+                                if arows:
+                                    mode_used = "or (fallback)"
                         for r in arows:
                             d = dict(r)
                             d["source"] = "aa_files"
@@ -1065,14 +986,13 @@ def _run_tui(
                 q = new_q.strip()
                 try:
                     if MD5_RE.fullmatch(q):
-                        results = search_md5(q, db_path=args.db, limit=max(1, args.limit))
+                        results = search_md5(q, limit=max(1, args.limit))
                         mode_used = "md5"
                     else:
                         mode = "exact" if args.exact else "or" if args.loose else "auto"
                         results, mode_used = search_name(
                             q,
                             args.author,
-                            db_path=args.db,
                             mode=mode,
                             fmt=args.format,
                             lang=args.lang,
@@ -1151,7 +1071,6 @@ def main() -> int:
     parser.add_argument(
         "-n", "--limit", type=int, default=40, help="Max results (default: 40)"
     )
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="Path to SQLite DB")
     parser.add_argument(
         "--qb-url",
         default=DEFAULT_QB_URL,
@@ -1190,7 +1109,6 @@ def main() -> int:
     text = " ".join(args.query).strip()
 
     available_dbs = (
-        args.db,
         AA_FILES_DB,
         ZLIB3_DB,
         LIBGEN_DB,
@@ -1206,7 +1124,7 @@ def main() -> int:
     try:
         if args.md5 or (text and not args.author and MD5_RE.fullmatch(text)):
             digest = args.md5 or text
-            results = search_md5(digest, db_path=args.db, limit=max(1, args.limit))
+            results = search_md5(digest, limit=max(1, args.limit))
             mode_used = "md5"
             query_label = digest
         elif text or args.author:
@@ -1214,7 +1132,6 @@ def main() -> int:
             results, mode_used = search_name(
                 text,
                 args.author,
-                db_path=args.db,
                 mode=mode,
                 fmt=args.format,
                 lang=args.lang,
