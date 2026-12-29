@@ -47,6 +47,7 @@ from time import monotonic
 from typing import Callable
 
 ROOT = Path(__file__).resolve().parent
+BOOKS_TORRENTS_DB = ROOT / "books_torrents.db"
 AA_FILES_DB = ROOT / "aa_files.db"
 ZLIB3_DB = ROOT / "zlib3.db"
 ZLIB3_FILES_DB = ROOT / "zlib3_files.db"
@@ -155,6 +156,20 @@ ARCHIVE_EXTS = {
 }
 ARCHIVE_WARNING = "⚠ WARNING:\nTHIS FILE IS BURIED INSIDE AN ARCHIVE"
 
+BOOKS_TORRENTS_SELECT = """
+    SELECT
+        b.title,
+        b.author,
+        b.year,
+        b.lang,
+        b.format,
+        b.md5,
+        b.zlibrary_id AS torrent_location,
+        t.name AS torrent_name,
+        t.btih,
+        t.magnet
+"""
+
 # ---------- Database search ----------
 
 
@@ -216,6 +231,41 @@ def _extra_filters(
     return sql, params
 
 
+def _run_books_torrents_query(
+    conn: sqlite3.Connection,
+    expr: str,
+    fmt: str | None,
+    lang: str | None,
+    limit: int,
+    exact_phrase: str | None = None,
+) -> list[dict]:
+    extra_sql, extra_params = _extra_filters(fmt, lang)
+    if exact_phrase:
+        extra_sql += " AND (lower(b.title) LIKE ? OR lower(b.author) LIKE ?)"
+        phrase = "%" + exact_phrase.lower() + "%"
+        extra_params.extend([phrase, phrase])
+    pool = max(limit * 20, 400)
+    rows = conn.execute(
+        BOOKS_TORRENTS_SELECT
+        + f"""
+        FROM (
+            SELECT rowid, bm25(books_fts, 2.0, 1.0) AS score
+            FROM books_fts
+            WHERE books_fts MATCH ?
+            ORDER BY score
+            LIMIT ?
+        ) hits
+        JOIN books b ON b.id = hits.rowid
+        JOIN torrents t ON t.id = b.torrent_id
+        WHERE 1=1 {extra_sql}
+        ORDER BY hits.score
+        LIMIT ?
+        """,
+        [expr, pool, *extra_params, limit],
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def is_archive(row: dict, matched_name: str | None = None) -> bool:
     fmt = (row.get("format") or "").strip().lower().lstrip(".")
     if fmt in ARCHIVE_EXTS or fmt.endswith(".zip"):
@@ -262,6 +312,22 @@ def search_md5(
             d = dict(r)
             d["source"] = "aa_files"
             results.append(d)
+    if BOOKS_TORRENTS_DB.is_file():
+        with contextlib.closing(_connect(BOOKS_TORRENTS_DB)) as conn:
+            rows = conn.execute(
+                BOOKS_TORRENTS_SELECT
+                + """
+                FROM books b
+                JOIN torrents t ON t.id = b.torrent_id
+                WHERE b.md5 = ?
+                LIMIT ?
+                """,
+                (digest, limit),
+            ).fetchall()
+        for r in rows:
+            d = dict(r)
+            d["source"] = "books_torrents"
+            results.append(d)
     if ZLIB3_DB.is_file():
         import zlib3
 
@@ -295,6 +361,51 @@ def search_name(
 
     hits: list[dict] = []
     mode_used = mode if mode in ("exact", "and", "or") else "and"
+
+    if BOOKS_TORRENTS_DB.is_file():
+        with contextlib.closing(_connect(BOOKS_TORRENTS_DB)) as conn:
+            if not _has_fts(conn):
+                raise RuntimeError(
+                    "books_fts index is missing in books_torrents.db; rebuild it first."
+                )
+
+            def build_books_expr(search_mode: str) -> str:
+                parts = []
+                if query.strip():
+                    p = _fts_expr(query, search_mode, field="title" if author.strip() else None)
+                    if p:
+                        parts.append(p)
+                if author.strip():
+                    p = _fts_expr(author, search_mode, field="author")
+                    if p:
+                        parts.append(p)
+                return " AND ".join(parts)
+
+            if mode in ("exact", "and", "or"):
+                expr = build_books_expr(mode)
+                phrase = query.strip() if mode == "exact" and query.strip() else None
+                books_hits = _run_books_torrents_query(
+                    conn, expr, fmt, lang, limit, exact_phrase=phrase
+                ) if expr else []
+                mode_used = mode
+            else:
+                expr = build_books_expr("and")
+                books_hits = (
+                    _run_books_torrents_query(conn, expr, fmt, lang, limit)
+                    if expr
+                    else []
+                )
+                if not books_hits and len(_tokens(query) + _tokens(author)) >= 2:
+                    expr = build_books_expr("or")
+                    if expr:
+                        books_hits = _run_books_torrents_query(
+                            conn, expr, fmt, lang, limit
+                        )
+                        if books_hits:
+                            mode_used = "or (fallback)"
+            for hit in books_hits:
+                hit["source"] = "books_torrents"
+            hits.extend(books_hits)
 
     # Also query zlib3.db and libgen.db when installed.
     def _matches_filters(r: dict) -> bool:
@@ -1109,6 +1220,7 @@ def main() -> int:
     text = " ".join(args.query).strip()
 
     available_dbs = (
+        BOOKS_TORRENTS_DB,
         AA_FILES_DB,
         ZLIB3_DB,
         LIBGEN_DB,
