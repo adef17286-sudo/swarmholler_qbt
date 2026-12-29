@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Download and compactly import Anna's Archive `files` shards one at a time.
+"""Download precompiled databases or build aa_files.db from Anna's Archive shards.
 
-Keeps only the fields needed for book lookup & qBittorrent seeding/downloading:
-  md5 (16-byte BLOB), title, author, year, lang, format, torrent_id, location
-and immediately deletes each ~14 GB .json.gz shard after importing it.
+By default, downloads the precompiled `.db` files from `sql.torrent` into the
+repository root. Use `--from-shards` to build `aa_files.db` from source instead.
+
+The shard path keeps only fields needed for book lookup and qBittorrent:
+md5, title, author, year, lang, format, torrent_id, and location. It downloads
+one ~14 GB shard at a time and deletes each shard after import.
 
 Usage:
-    python3 sync_aa_compact.py              # download + import all 12 files shards
-    python3 sync_aa_compact.py --limit 1    # test with just 1 shard
+    python3 sync_aa_compact.py              # download precompiled databases
+    python3 sync_aa_compact.py --from-shards # build aa_files.db from all shards
+    python3 sync_aa_compact.py --from-shards --limit 1  # test with 1 shard
     python3 sync_aa_compact.py --status     # show progress & DB stats
 """
 
@@ -40,6 +44,18 @@ DATA = ROOT / "aa-index"
 DB_PATH = ROOT / "aa_files.db"
 TORRENTS_JSON = DATA / "torrents.json"
 GIB = 1024**3
+SQL_TORRENT_MAGNET = (
+    "magnet:?xt=urn:btih:cf9a6fbdfe6fb195d8fcb8586c7d2d5973abd860"
+    "&dn=sql"
+    "&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"
+    "&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce"
+    "&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce"
+)
+SQL_TORRENT_SIZE = 17_837_207_552
+SQL_DOWNLOAD_DIR = ROOT / ".tmp-sql-torrent"
+SQL_DOWNLOAD_MARKER = SQL_DOWNLOAD_DIR / ".managed-by-sync-aa-compact"
+SQL_INSTALL_MANIFEST = ROOT / ".sql-torrent-installed.json"
+SQL_TORRENT_BTIH = "cf9a6fbdfe6fb195d8fcb8586c7d2d5973abd860"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS shards (
@@ -171,6 +187,133 @@ def download_shard(idx: int, rel_path: str, expected_size: int) -> Path:
     if not target.is_file() or target.stat().st_size != expected_size:
         raise ValueError(f"Size mismatch for {target}")
     return target
+
+
+def download_precompiled_databases() -> None:
+    installed: dict[str, int] = {}
+    if SQL_INSTALL_MANIFEST.is_file():
+        manifest = json.loads(SQL_INSTALL_MANIFEST.read_text())
+        files = manifest.get("files") if isinstance(manifest, dict) else None
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("btih") != SQL_TORRENT_BTIH
+            or not isinstance(files, dict)
+            or not files
+            or any(
+                not isinstance(name, str)
+                or Path(name).name != name
+                or not name.endswith(".db")
+                or not isinstance(size, int)
+                or isinstance(size, bool)
+                or size < 0
+                for name, size in files.items()
+            )
+        ):
+            raise ValueError(f"Invalid installed-database manifest: {SQL_INSTALL_MANIFEST}")
+        installed = files
+        if installed and all(
+            isinstance(size, int)
+            and (ROOT / name).is_file()
+            and (ROOT / name).stat().st_size == size
+            for name, size in installed.items()
+        ):
+            print("Precompiled sql.torrent databases are already installed.")
+            return
+
+    if not shutil.which("aria2c"):
+        raise FileNotFoundError("aria2c is required to download sql.torrent")
+
+    if SQL_DOWNLOAD_DIR.exists():
+        if SQL_DOWNLOAD_DIR.is_symlink() or not SQL_DOWNLOAD_MARKER.is_file():
+            raise FileExistsError(
+                f"Refusing to use unrecognized staging directory: {SQL_DOWNLOAD_DIR}"
+            )
+        staged_size = sum(
+            path.stat().st_size
+            for path in SQL_DOWNLOAD_DIR.rglob("*")
+            if path.is_file()
+        )
+    else:
+        staged_size = 0
+        SQL_DOWNLOAD_DIR.mkdir(parents=True)
+        SQL_DOWNLOAD_MARKER.touch()
+    free = shutil.disk_usage(ROOT).free
+    if free + staged_size < SQL_TORRENT_SIZE + GIB:
+        raise OSError(
+            f"Need {(SQL_TORRENT_SIZE + GIB - staged_size) / GIB:.1f} GiB "
+            f"more free space, have {free / GIB:.1f} GiB"
+        )
+
+    print(
+        f"Downloading precompiled databases from sql.torrent "
+        f"({SQL_TORRENT_SIZE / GIB:.2f} GiB)...",
+        flush=True,
+    )
+    subprocess.run(
+        [
+            "aria2c",
+            "--no-conf",
+            "--continue=true",
+            "--auto-file-renaming=false",
+            "--file-allocation=none",
+            "--seed-time=0",
+            "--summary-interval=60",
+            "--console-log-level=warn",
+            f"--dir={SQL_DOWNLOAD_DIR}",
+            SQL_TORRENT_MAGNET,
+        ],
+        check=True,
+    )
+
+    db_files = sorted(path for path in SQL_DOWNLOAD_DIR.rglob("*.db") if path.is_file())
+    if not db_files:
+        raise ValueError(f"No .db files found in downloaded torrent at {SQL_DOWNLOAD_DIR}")
+
+    destinations: dict[str, Path] = {}
+    for source in db_files:
+        name = source.name
+        if name in destinations:
+            raise ValueError(f"Duplicate database filename in torrent: {name}")
+        existing = ROOT / name
+        if existing.exists() and not (
+            installed.get(name) == source.stat().st_size
+            and existing.is_file()
+            and existing.stat().st_size == source.stat().st_size
+        ):
+            raise FileExistsError(
+                f"{existing} already exists; move or remove it before installing "
+                "the precompiled database"
+            )
+        with source.open("rb") as db_file:
+            if db_file.read(16) != b"SQLite format 3\x00":
+                raise ValueError(f"Downloaded file is not a SQLite database: {source}")
+        destinations[name] = source
+
+    for name, source in destinations.items():
+        destination = ROOT / name
+        if destination.exists():
+            print(f"Keeping already installed {name}", flush=True)
+        else:
+            source.replace(destination)
+            print(f"Installed {name}", flush=True)
+
+    manifest_path = SQL_INSTALL_MANIFEST.with_suffix(".json.tmp")
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "btih": SQL_TORRENT_BTIH,
+                "files": {
+                    name: (ROOT / name).stat().st_size for name in destinations
+                },
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    manifest_path.replace(SQL_INSTALL_MANIFEST)
+
+    shutil.rmtree(SQL_DOWNLOAD_DIR)
 
 
 def import_shard(
@@ -324,15 +467,29 @@ def show_status() -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--limit", type=int, help="Stop after importing N new shards")
     parser.add_argument("--status", action="store_true", help="Show import status")
+    parser.add_argument(
+        "--from-shards",
+        action="store_true",
+        help="Build aa_files.db from source shards instead of downloading precompiled databases",
+    )
     parser.add_argument(
         "--skip-fts", action="store_true", help="Skip FTS5 rebuild at the end"
     )
     args = parser.parse_args()
 
     if args.status:
+        show_status()
+        return 0
+
+    if not args.from_shards:
+        if args.limit is not None or args.skip_fts:
+            parser.error("--limit and --skip-fts require --from-shards")
+        download_precompiled_databases()
         show_status()
         return 0
 

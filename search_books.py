@@ -3,8 +3,8 @@
 
 Uses selective single-file download logic ported from tampermonkey.js:
   - Looks up torrents in qBittorrent by infohash (handles already-added torrents)
-  - Adds new magnets paused, waits for metadata/file list, deselects other files
-    in chunks of 1000, sets priority=1 on the target file, and starts/resumes
+  - Adds new magnets paused, starts them to fetch metadata, pauses until file
+    selection, deselects other files in chunks of 1000, then starts/resumes
   - Preserves the archive/.zip warning message before downloading
 
 Interactive controls (TTY default; use --plain or --json to disable):
@@ -625,6 +625,13 @@ class QBClient:
         except QBError:
             self.call("POST", "/api/v2/torrents/resume", {"hashes": infohash})
 
+    def stop(self, infohash: str) -> None:
+        # qBittorrent v5+ uses /stop; older versions use /pause.
+        try:
+            self.call("POST", "/api/v2/torrents/stop", {"hashes": infohash})
+        except QBError:
+            self.call("POST", "/api/v2/torrents/pause", {"hashes": infohash})
+
     def recheck(self, infohash: str) -> None:
         self.call("POST", "/api/v2/torrents/recheck", {"hashes": infohash})
 
@@ -668,14 +675,19 @@ def download_via_qb(
     if is_new:
         status("Adding magnet (paused)...")
         qb.add_magnet(magnet, {"paused": "true", "stopped": "true"})
-        status("Waiting for qBittorrent to load metadata...")
+        status("Waiting for qBittorrent to register the torrent...")
         torrent = qb.wait_for_torrent(btih, timeout=45.0)
         if not torrent:
             return False, "qBittorrent did not list the torrent within 45s."
+        status("Starting torrent to fetch metadata...")
+        qb.start(torrent["hash"])
 
     infohash = torrent["hash"]
     status("Reading torrent file list (waiting for metadata)...")
     files = qb.wait_for_files(infohash, timeout=60.0)
+    if is_new:
+        status("Pausing torrent until file selection...")
+        qb.stop(infohash)
     if not files:
         return False, "Torrent has no file list yet (waiting for peers/metadata)."
 
@@ -767,10 +779,12 @@ def seed_via_qb(
             extra["savepath"] = str(save_path.expanduser().resolve())
         status("Adding magnet (paused) for seeding...")
         qb.add_magnet(magnet, extra)
-        status("Waiting for qBittorrent to load metadata...")
+        status("Waiting for qBittorrent to register the torrent...")
         torrent = qb.wait_for_torrent(btih, timeout=45.0)
         if not torrent:
             return False, "qBittorrent did not list the torrent within 45s."
+        status("Starting torrent to fetch metadata...")
+        qb.start(torrent["hash"])
 
     infohash = torrent["hash"]
     qb_save_path = torrent.get("save_path")
@@ -779,6 +793,9 @@ def seed_via_qb(
 
     status("Reading torrent file list (waiting for metadata)...")
     files = qb.wait_for_files(infohash, timeout=60.0)
+    if is_new:
+        status("Pausing torrent until file selection...")
+        qb.stop(infohash)
     if not files:
         return False, "Torrent has no file list yet (waiting for peers/metadata)."
 
