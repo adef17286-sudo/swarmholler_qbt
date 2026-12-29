@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Search books_torrents.db by MD5 sum or name and download/seed via qBittorrent-nox.
+"""Search available book databases by MD5 or name and use qBittorrent-nox.
 
 Uses selective single-file download logic ported from tampermonkey.js:
   - Looks up torrents in qBittorrent by infohash (handles already-added torrents)
@@ -362,48 +362,51 @@ def search_name(
     if not query.strip() and not author.strip():
         return [], "empty"
 
-    with contextlib.closing(_connect(db_path)) as conn:
-        if not _has_fts(conn):
-            raise RuntimeError(
-                "books_fts index is missing in books_torrents.db; rebuild it first."
-            )
+    hits: list[dict] = []
+    mode_used = mode if mode in ("exact", "and", "or") else "and"
+    if db_path.is_file():
+        with contextlib.closing(_connect(db_path)) as conn:
+            if not _has_fts(conn):
+                raise RuntimeError(
+                    f"books_fts index is missing in {db_path.name}; rebuild it first."
+                )
 
-        def build(m: str) -> str:
-            parts = []
-            if query.strip():
-                p = _fts_expr(query, m, field="title" if author.strip() else None)
-                if p:
-                    parts.append(p)
-            if author.strip():
-                p = _fts_expr(author, m, field="author")
-                if p:
-                    parts.append(p)
-            return " AND ".join(parts)
+            def build(m: str) -> str:
+                parts = []
+                if query.strip():
+                    p = _fts_expr(query, m, field="title" if author.strip() else None)
+                    if p:
+                        parts.append(p)
+                if author.strip():
+                    p = _fts_expr(author, m, field="author")
+                    if p:
+                        parts.append(p)
+                return " AND ".join(parts)
 
-        if mode in ("exact", "and", "or"):
-            expr = build(mode)
-            if not expr:
-                return [], "empty"
-            phrase = query.strip() if (mode == "exact" and query.strip()) else None
-            hits = _run_fts_query(conn, expr, fmt, lang, limit, exact_phrase=phrase)
-            for h in hits:
-                h["source"] = "books_torrents"
-            mode_used = mode
-        else:
-            expr_and = build("and")
-            hits = _run_fts_query(conn, expr_and, fmt, lang, limit) if expr_and else []
-            mode_used = "and"
-            for h in hits:
-                h["source"] = "books_torrents"
-            if not hits:
-                all_toks = _tokens(query) + _tokens(author)
-                if len(all_toks) >= 2:
-                    expr_or = build("or")
-                    if expr_or:
-                        hits = _run_fts_query(conn, expr_or, fmt, lang, limit)
-                        for h in hits:
-                            h["source"] = "books_torrents"
-                        mode_used = "or (fallback)"
+            if mode in ("exact", "and", "or"):
+                expr = build(mode)
+                if not expr:
+                    return [], "empty"
+                phrase = query.strip() if (mode == "exact" and query.strip()) else None
+                hits = _run_fts_query(conn, expr, fmt, lang, limit, exact_phrase=phrase)
+                for h in hits:
+                    h["source"] = "books_torrents"
+                mode_used = mode
+            else:
+                expr_and = build("and")
+                hits = _run_fts_query(conn, expr_and, fmt, lang, limit) if expr_and else []
+                mode_used = "and"
+                for h in hits:
+                    h["source"] = "books_torrents"
+                if not hits:
+                    all_toks = _tokens(query) + _tokens(author)
+                    if len(all_toks) >= 2:
+                        expr_or = build("or")
+                        if expr_or:
+                            hits = _run_fts_query(conn, expr_or, fmt, lang, limit)
+                            for h in hits:
+                                h["source"] = "books_torrents"
+                            mode_used = "or (fallback)"
 
     # Also query zlib3.db and libgen.db when installed.
     def _matches_filters(r: dict) -> bool:
@@ -1136,7 +1139,7 @@ def _run_tui(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Search books_torrents.db by MD5 or name and download via qBittorrent-nox."
+        description="Search available book databases by MD5 or name and download via qBittorrent-nox."
     )
     parser.add_argument(
         "query", nargs="*", help="32-char MD5 sum or book title/keywords"
@@ -1186,8 +1189,18 @@ def main() -> int:
     args = parser.parse_args()
     text = " ".join(args.query).strip()
 
-    if not args.db.is_file():
-        print(f"Database not found: {args.db}", file=sys.stderr)
+    available_dbs = (
+        args.db,
+        AA_FILES_DB,
+        ZLIB3_DB,
+        LIBGEN_DB,
+    )
+    if not any(path.is_file() for path in available_dbs):
+        print(
+            "No searchable databases found. Run `python3 sync_aa_compact.py` "
+            "to download the precompiled databases, or install a catalog database.",
+            file=sys.stderr,
+        )
         return 1
 
     try:
