@@ -19,7 +19,7 @@ python3 setup_databases.py             # interactively pick databases to build
 
 python3 search_books.py "left hand of darkness"
 python3 search_books.py 87b17fe29c0d2f1c49472cf3b218f9db
-python3 search_books.py <md5> --seed /path/to/your/book.epub
+python3 search_books.py --seed /path/to/your/book.epub
 ```
 
 ## Dependencies
