@@ -18,7 +18,7 @@ Examples:
     ./search_books.py "left hand of darkness"
     ./search_books.py 87b17fe29c0d2f1c49472cf3b218f9db
     ./search_books.py --md5 87b17fe29c0d2f1c49472cf3b218f9db
-    ./search_books.py 87b17fe29c0d2f1c49472cf3b218f9db --seed ~/books/left-hand.epub
+    ./search_books.py --seed ~/books/left-hand.epub
     ./search_books.py "darkness le guin" --format epub -n 25
     ./search_books.py --md5 87b17fe29c0d2f1c49472cf3b218f9db --json
     ./search_books.py "dune" --qb-url http://127.0.0.1:8080
@@ -1191,7 +1191,7 @@ def main() -> int:
         "--seed",
         type=Path,
         metavar="FILE",
-        help="Seed a local book file you already have via qBittorrent-nox (matches first result)",
+        help="Find the matching catalog entry by the file's MD5 and seed it (no query needed)",
     )
     parser.add_argument(
         "--save-path",
@@ -1234,7 +1234,16 @@ def main() -> int:
         return 1
 
     try:
-        if args.md5 or (text and not args.author and MD5_RE.fullmatch(text)):
+        if args.seed:
+            seed_file = args.seed.expanduser().resolve()
+            if not seed_file.is_file():
+                print(f"File not found: {seed_file}", file=sys.stderr)
+                return 1
+            digest = _file_md5(seed_file)
+            results = search_md5(digest, limit=max(1, args.limit))
+            mode_used = "md5"
+            query_label = digest
+        elif args.md5 or (text and not args.author and MD5_RE.fullmatch(text)):
             digest = args.md5 or text
             results = search_md5(digest, limit=max(1, args.limit))
             mode_used = "md5"
@@ -1256,7 +1265,7 @@ def main() -> int:
                 return 0
             parser.print_help()
             return 0
-    except (ValueError, RuntimeError, sqlite3.Error) as exc:
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         print(f"Search error: {exc}", file=sys.stderr)
         return 1
 
